@@ -10,6 +10,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from field_converter.postprocessing import SmoothingConfig
+from field_converter.evaluation.trajectory_cache import evaluate_postprocessed_predictions
 from field_converter.evaluation.diagnostics import PredictionDiagnostics
 from field_converter.evaluation.metrics import MetricsAccumulator
 from field_converter.geometry.transforms import cam_to_world
@@ -56,10 +58,14 @@ class Evaluator:
         save_predictions_npz: bool = True,
         save_predictions_csv: bool = False,
         prediction_mode: PredictionModeStr = "absolute",
+        postprocessing: SmoothingConfig | None = None,
+        timeline_dir: Path | None = None,
     ) -> None:
         self.stats = stats
         self.device = device
-        self.save_predictions_npz = bool(save_predictions_npz)
+        self.postprocessing = postprocessing
+        self.timeline_dir = timeline_dir
+        self.save_predictions_npz = bool(save_predictions_npz or postprocessing is not None)
         self.save_predictions_csv = bool(save_predictions_csv)
         self.prediction_mode = prediction_mode
 
@@ -304,5 +310,13 @@ class Evaluator:
                 out_dir=diagnostics_dir,
                 prefix=diagnostics_prefix or split_name,
             )
+
+        if self.postprocessing is not None and predictions_npz_path is not None:
+            filtered_metrics = evaluate_postprocessed_predictions(
+                predictions_npz_path, Path(dataloader.dataset.data_dir), split_name,
+                self.postprocessing, timeline_dir=self.timeline_dir)
+            metrics = {**{"raw_" + key: value for key, value in metrics.items()}, **filtered_metrics}
+            predictions_npz_path = out_dir / f"{split_name}_{self.postprocessing.family}_world_predictions.npz"
+            predictions_csv_path = None  # separately preserved CSV describes raw roots
 
         return EvalOutputs(metrics=metrics, predictions_npz_path=predictions_npz_path, predictions_csv_path=predictions_csv_path)

@@ -1,0 +1,113 @@
+campaign_name: matched_v1
+data_dir: data
+data_output_root: data/comparison
+output_root: outputs/comparison
+base_configs:
+  mlp: configs/ablation/base_mlp_delta_pitch.yaml
+  tcn: configs/ablation/base_tcn_delta_pitch.yaml
+  transformer: configs/ablation/base_transformer_delta_pitch.yaml
+
+# Frozen before any experiment. All remaining matches form this fold's train.
+folds:
+  eng_fra: {test_match: ENG_FRA, valid_match: BRA_KOR}
+  cro_mor: {test_match: CRO_MOR, valid_match: BRA_KOR}
+  arg_cro: {test_match: ARG_CRO, valid_match: ARG_FRA}
+  fra_mor: {test_match: FRA_MOR, valid_match: MOR_POR}
+  net_arg: {test_match: NET_ARG, valid_match: BRA_KOR}
+
+preprocessing:
+  sequences_file: sequences_gt.txt
+  raw_features_dirname: features
+  raw_root_init_dirname: root_init_cam
+  pelvis_mode: hips_mean
+  min_bbox_size_px: 10.0
+  seed: 12345
+
+comparison:
+  search_seed: 1729
+  final_seeds: [1235, 2027, 31415]
+  num_workers: 2
+  # The same ordered fields and normalization for all architectures.
+  input_config:
+    use_x3d_sam_rel: true
+    use_x2d_img: true
+    use_x2d_box: true
+    use_pitch_points_2d: true
+    use_bbox_feat: true
+    bbox_clean_or_noisy: clean
+    use_cam_feat: true
+    cam_feat_type: boosted_clean
+    use_ground_intersection: true
+    use_root_init_as_input: false
+    use_valid_joints_as_input: true
+  # Preserve jumps/fast movements and all valid roots. No extra outlier/bbox
+  # rejection in this translation-only comparison. Existing input normalization
+  # uses the same documented 10px minimum box size for every architecture.
+  dataset_filters:
+    min_in_image_joints_ratio: null
+    min_bbox_width_px: null
+    min_bbox_height_px: null
+    min_bbox_margin_px: null
+  context:
+    frames: 41
+    fps: 50.0                 # checked against decoded video timestamps
+    stride: 8
+    fusion: nearest_center   # one closest-center window per frame; keeps the effective support <=41 frames
+    max_gap_s: 0.25
+    timeline_overrides_dir: null  # optional authoritative <sequence>.npz timelines/reset/shot/track masks
+    cut_histogram_threshold: 0.7
+    camera_reset_degrees: 15.0
+    camera_reset_metres: 8.0
+  budget:
+    # Equal trial count, epoch/patience/time caps; no warm starts or temporal losses.
+    search: {trials: 4, epochs: 12, patience: 4, max_hours: 1.75, job_hours: 2}
+    final: {epochs: 45, patience: 10, max_hours: 6.5, job_hours: 8}
+    max_gpu_hours: 480
+    max_compute_days: 21
+    concurrency: 1
+  search_spaces:
+    mlp:
+      batch_size: 512
+      eval_batch_size: 1024
+      lr: [0.0001, 0.003]
+      weight_decay: [0.000001, 0.001]
+      dropout: [0.0, 0.25]
+      models:
+        - {hidden_dims: [256, 256, 128]}
+        - {hidden_dims: [512, 512, 256]}
+        - {hidden_dims: [1024, 1024, 512]}
+        - {hidden_dims: [512, 512, 512, 512, 512]}
+    tcn:
+      batch_size: 64
+      eval_batch_size: 64
+      lr: [0.00003, 0.001]
+      weight_decay: [0.000001, 0.001]
+      dropout: [0.0, 0.25]
+      models:
+        - {encoder_hidden_dims: [128], temporal_hidden_dim: 128, temporal_dilations: [1, 2, 4]}
+        - {encoder_hidden_dims: [192, 192], temporal_hidden_dim: 192, temporal_dilations: [1, 2, 4, 8]}
+        - {encoder_hidden_dims: [256, 256], temporal_hidden_dim: 256, temporal_dilations: [1, 2, 4, 8]}
+        - {encoder_hidden_dims: [192, 192], temporal_hidden_dim: 192, temporal_dilations: [1, 2, 4, 8, 16]}
+    transformer:
+      batch_size: 64
+      eval_batch_size: 64
+      lr: [0.00005, 0.001]
+      weight_decay: [0.000001, 0.001]
+      dropout: [0.0, 0.25]
+      models:
+        - {encoder_hidden_dims: [128], d_model: 128, num_layers: 2, num_heads: 4, dim_feedforward: 256}
+        - {encoder_hidden_dims: [192], d_model: 192, num_layers: 3, num_heads: 4, dim_feedforward: 384}
+        - {encoder_hidden_dims: [256], d_model: 256, num_layers: 2, num_heads: 4, dim_feedforward: 512}
+        - {encoder_hidden_dims: [256], d_model: 256, num_layers: 4, num_heads: 8, dim_feedforward: 1024}
+  smoothing:
+    seed: 271828
+    trials_per_family: 6
+    support_s: 0.8           # total span; Gaussian +/-0.4s, SG no wider
+    max_gap_s: 0.25
+    polyorders: [2, 3]
+    ranges:
+      sigma_s: [0.01, 0.25]
+      window_s: [0.06, 0.8]
+      process_noise: [0.001, 1000.0]   # m²/s³, continuous white acceleration
+      measurement_var: [0.0001, 10.0] # m², isotropic R
+      initial_velocity_var: [0.1, 100.0] # m²/s²

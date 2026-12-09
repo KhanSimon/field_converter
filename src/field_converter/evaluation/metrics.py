@@ -17,6 +17,7 @@ class MetricsAccumulator:
     """Accumulates evaluation metrics in de-normalized units."""
 
     # Root translation errors (per-sample)
+    _world_root_errors: list[np.ndarray] = field(default_factory=list)
     _root_errors: list[np.ndarray] = field(default_factory=list)
     _root_abs_axis_sum: np.ndarray = field(default_factory=lambda: np.zeros((3,), dtype=np.float64))
     _root_count: int = 0
@@ -77,6 +78,10 @@ class MetricsAccumulator:
         self._root_abs_axis_sum += diff_root.detach().abs().sum(dim=0).cpu().numpy().astype(np.float64)
         self._root_count += int(diff_root.shape[0])
 
+        world_root_pred = cam_to_world(root_pred_m, R=R, t=t)
+        world_root_gt = cam_to_world(root_gt_m, R=R, t=t)
+        self._world_root_errors.append(torch.linalg.norm(world_root_pred - world_root_gt, dim=-1).detach().cpu().numpy())
+
         # ---- Joint reconstruction (camera, meters)
         X_cam_pred = reconstruct_X_cam_pred(x3d_sam_norm=x3d_sam_norm, root_cam_norm=root_pred_norm, stats=stats)
 
@@ -102,7 +107,7 @@ class MetricsAccumulator:
         # the prediction and the GT pelvis for the target. Camera/world axes are
         # kept unchanged, so this removes translation only (no rotation or
         # scale alignment).
-        X_local_pred = X_cam_pred - root_pred_m.unsqueeze(-2)
+        X_local_pred = stats.denorm_sam3d_rel(x3d_sam_norm)
         Y_local_gt = Y_cam_gt - root_gt_m.unsqueeze(-2)
         dist_local = torch.linalg.norm(X_local_pred - Y_local_gt, dim=-1)  # (B,25)
         vals_local = dist_local[mask]
@@ -121,6 +126,7 @@ class MetricsAccumulator:
 
     def compute(self) -> Dict[str, float]:
         metrics: Dict[str, float] = {}
+        metrics["world_root_error_mean_m"] = float(np.concatenate(self._world_root_errors).mean()) if self._world_root_errors else float("nan")
 
         if self._root_count > 0 and self._root_errors:
             root_all = np.concatenate(self._root_errors, axis=0)

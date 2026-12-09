@@ -106,3 +106,67 @@ outputs/predictions/inference/<run_name>/<sequence>/
 
 Le YAML exact du run est obligatoire : un checkpoint `.pt` ne contient pas à
 lui seul l'architecture et la sélection des features.
+
+## Inférence configurable et lissage du root
+
+Les traitements s'appliquent au checkpoint existant, sans entraînement. Les
+scripts et commandes Slurm sont détaillés dans
+[scripts/inference/README.md](../../../scripts/inference/README.md).
+
+Le CLI accepte un profil `--inference-config` YAML/JSON séparé du YAML
+d'entraînement, avec les champs `source_fps`, `target_fps`, `inference_stride`,
+`smoothing` et `output_dir` :
+
+```bash
+python -m field_converter.inference \
+  --model-type transformer \
+  --config outputs/eval_reports/root_transformer_v1_delta_new_root_init_wo_vj_gi_pp_k/config_used.yaml \
+  --checkpoint best \
+  --sequence ekstraklasa_001999 \
+  --source-fps 25 --target-fps 50 \
+  --inference-config configs/inference/ekstraklasa_smooth.yaml
+```
+
+Ce profil utilise stride 5 et Butterworth 2 Hz/ordre 3, avec des sorties dans
+`outputs/predictions/inference_smoothed/<run_name>/<sequence>/`. Les options
+`--source-fps`, `--target-fps`, `--inference-stride`, `--smoothing-config` et `--output-dir` remplacent les champs
+correspondants du profil. L'absence de profil/overrides conserve le comportement
+historique du CLI direct. Le stride ne concerne que TCN/Transformer et ne change
+ni la fenêtre d'entraînement, ni le checkpoint. Pour un MLP, omettre le stride
+du profil et du CLI ; une valeur explicite est rejetée.
+
+Le lissage opère après dénormalisation et fusion des fenêtres, dans le repère
+monde fixe du terrain. Les roots caméra, normalisés, monde source, les joints 3D
+et les projections 2D sont reconstruits de façon cohérente. La pose relative
+SAM3D reste identique ; seules les translations du squelette changent.
+
+Butterworth utilise `cutoff_hz`, `order`, `min_segment_frames` et `max_gap_s`.
+L'application aller-retour est hors ligne, non causale, sans décalage de phase.
+Chaque trou de suivi ou reset coupe le segment ; les segments de moins de
+32 frames (preset) ou trop courts pour le padding sont conservés. Les timestamps
+doivent être réguliers dans chaque segment et la coupure inférieure à Nyquist.
+Les presets gaussien (sigma 80 ms), Butterworth 3 Hz et identity sont disponibles
+dans `configs/inference/`. Le filtre identity désactive le lissage.
+
+Un filtre actif nécessite une chronologie connue. `--source-fps` en fournit une
+lors du rééchantillonnage ; `--timestamps-path` accepte des timestamps réels
+`.npy` ou `.npz` pour une seule séquence. Les frontières de plan/tracking peuvent
+être fournies avec `--reset-mask-path` de forme `(T,)` ou `(N,T)`.
+
+Le module `field_converter.inference.postprocess` applique les mêmes filtres à
+un `predictions.npz` existant, sans GPU ni modèle. Il reçoit `--input`,
+`--output-dir` (dossier exact de séquence) et `--smoothing-config`. Les anciens
+exports nécessitent `--normalization-stats` du run pour produire les coordonnées
+normalisées ; les nouveaux exports incluent ces statistiques. Le root brut,
+lorsqu'il existe, sert de point de départ pour éviter le lissage cumulatif.
+
+`root_world_raw_m`, `root_raw_m` et `root_raw_norm` conservent les prédictions
+brutes ; `root_world_pred_m`, `root_pred_m`, `root_pred_norm`, les joints et les
+projections correspondent aux prédictions finales. `root_delta_pred_*` conserve
+la correction brute du modèle ; `root_delta_final_*` est le root final moins le
+root initial. `root_normalization_mean_m` et `root_normalization_std_m` permettent
+le retraitement sans recharger les statistiques depuis le disque.
+`summary.json` exporte
+le filtre effectif, le stride réel et `smoothing_diagnostics` avant/après :
+seconde différence médiane/P95, RMS passe-haut 3 Hz, réductions et déplacement
+appliqué. Ces mesures de régularité ne remplacent pas une erreur 3D contre GT.

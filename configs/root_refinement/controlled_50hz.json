@@ -1,0 +1,40 @@
+{
+  "protocol": "November A/B full-support centres, 50 Hz, stride 1",
+  "folds": ["eng_fra", "fra_mor", "arg_cro"],
+  "seeds": [1235, 2027, 31415],
+  "selection": "minimum observation-weighted mean validation root error within each fold; stable candidate order breaks ties; learned filters selected separately per checkpoint",
+  "primary_temporal_radius_frames": 20,
+  "gaussian_sigma_frames": [0, 0.5, 1, 2, 3, 5, 8, 10],
+  "gaussian_truncate_sigma": 3,
+  "rts_q_m2_s3": [0.001, 0.01, 0.1, 1, 10, 100, 1000],
+  "rts_r_m2": 0.01,
+  "initial_velocity_var_m2_s2": 25.0,
+  "missing_frames": "split at every absent frame, every reset and every sequence/identity boundary; never interpolate original missing observations",
+  "optimizer": {
+    "primary": "paper_two_stage",
+    "stage1": "project 3D SAM centroid to bounding-box centre",
+    "stage2": "mean squared reprojection to finite SAM 2D joints",
+    "maxiter_per_stage": 50,
+    "method": "independent scipy L-BFGS-B; analytic gradient; no shared batch line search",
+    "ftol": 1e-12,
+    "gtol": 1e-7,
+    "maxls": 40,
+    "maxcor": 10,
+    "minimum_joint_depth_m": 0.05,
+    "depth_bound": "camera root z >= 0.0500001 - minimum relative joint z",
+    "fallback": "initialization on nonfinite/invalid input or output, exception or increased SAM reprojection MSE; never use GT",
+    "iteration_cap": "retain finite nonworsening iterate and report unconverged status",
+    "secondary": "code_centroid, one independent solve followed by official world-axis delta clamp [3,3,0.2] m; adaptation, not exact global-batch PyTorch reproduction"
+  },
+  "pilot": {
+    "clip_selection": "upper median validation sequence by number of historical centres in eng_fra; tie by name",
+    "reference_samples": 32,
+    "equivalence_tolerance_m": 0.0001,
+    "maximum_fallback_fraction": 0.01,
+    "maximum_projected_cpu_hours": 48,
+    "workers": 4
+  },
+  "inference_uses_gt": false,
+  "new_training": false,
+  "g30": "secondary only if an exact existing timestamp mapping is immediately reusable"
+}

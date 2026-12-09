@@ -1,0 +1,24 @@
+{
+  "centre_source_m": [57.58, 39.08, 0],
+  "length_m": 105,
+  "width_m": 68,
+  "measurements": [
+    [28568, "mi-terrain touche éloignée", [0,-34,0], [1070,253]],
+    [28568, "cercle à mi-terrain côté éloigné", [0,-9.15,0], [1076,442]],
+    [28568, "cercle à mi-terrain côté proche", [0,9.15,0], [1083,662]],
+    [28568, "surface de réparation, coin intérieur éloigné", [-36,-20.16,0], [80,338]],
+    [45981, "coin extérieur éloigné", [-52.5,-34,0], [676,256]],
+    [45981, "surface de réparation, coin intérieur éloigné", [-36,-20.16,0], [907,360]],
+    [45981, "surface de réparation, coin intérieur proche", [-36,20.16,0], [332,751]],
+    [45981, "point de penalty", [-41.5,0,0], [526,495]],
+    [45981, "surface de but, coin intérieur éloigné", [-47,-9.16,0], [514,407]],
+    [45981, "surface de but, coin intérieur proche", [-47,9.16,0], [218,564]],
+    [45981, "mi-terrain touche éloignée", [0,-34,0], [1888,353]],
+    [45981, "cercle à mi-terrain côté proche", [0,9.15,0], [1857,779]],
+    [53000, "coin extérieur éloigné", [-52.5,-34,0], [1026,50]],
+    [53000, "surface de réparation, coin intérieur éloigné", [-36,-20.16,0], [1268,164]],
+    [53000, "surface de réparation, coin intérieur proche", [-36,20.16,0], [676,538]],
+    [53000, "surface de réparation, ligne de but côté proche", [-52.5,20.16,0], [182,436]],
+    [53000, "surface de but, coin intérieur proche", [-47,9.16,0], [568,356]]
+  ]
+}

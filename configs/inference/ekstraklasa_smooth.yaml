@@ -1,0 +1,13 @@
+# Inference-only settings: the trained checkpoint and its YAML stay unchanged.
+# CLI --inference-stride, --smoothing-config and --output-dir override this file.
+# FPS control sampling without changing the physical sequence duration.
+source_fps: 25
+target_fps: 50
+inference_stride: 5
+output_dir: outputs/predictions/inference_smoothed
+smoothing:
+  family: butterworth
+  cutoff_hz: 2.0
+  order: 3
+  min_segment_frames: 32
+  max_gap_s: 0.25

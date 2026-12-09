@@ -1,0 +1,13 @@
+{
+  "status": "fixed before any new test evaluation",
+  "purpose": "secondary code-inspired deterministic alternative, alongside the unchanged paper-inspired primary",
+  "centroid_target": "centroid of finite SAM 2D joints",
+  "centroid_3d": "mean corresponding fixed SAM relative 3D joints",
+  "optimizer": "independent L-BFGS-B in world displacement, maxiter 50, bounds +/-[3,3,0.2] m",
+  "differences_from_official": ["independent line searches", "continuous bounds rather than post-step clamp", "Field Converter radial projection", "split at original missing observations"],
+  "temporal": "BODY25 torso centroid from joints 2,5,9,12; median+5MAD jumps; interpolate outlier gaps <=3; Gaussian sigma3 reflect truncate4; retain original root when cleaned output invalid",
+  "full_strategy": "centroid refinement -> fixed SMART-inspired temporal procedure -> centroid refinement again",
+  "extra_filters": "same predeclared validation grids for Gaussian and local RTS on first centroid refinement",
+  "learned_weights": "none",
+  "pose_changes": "none"
+}

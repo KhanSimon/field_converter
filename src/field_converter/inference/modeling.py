@@ -12,7 +12,8 @@ from torch import nn
 from field_converter.models.root_refiner import RootRefiner
 from field_converter.models.root_tcn_refiner import RootTCNRefiner
 from field_converter.models.root_transformer_refiner import RootTransformerRefiner
-from field_converter.training.config import load_run_config
+from field_converter.inference.settings import _positive_stride
+from field_converter.training.config import _load_yaml_or_json, load_run_config
 from field_converter.training.dataset import infer_input_dim
 from field_converter.training.tcn.config import load_tcn_run_config
 from field_converter.training.transformer.config import load_transformer_run_config
@@ -37,6 +38,9 @@ class InferenceModel:
     stride: Optional[int]
     pad_mode: Optional[str]
     batch_size: int
+    aggregation: str = "mean"
+    max_gap_s: float = 0.25
+    max_window_span_s: Optional[float] = None
 
 
 def _resolve_checkpoint(checkpoint: str | Path, checkpoints_dir: Path) -> Path:
@@ -53,6 +57,7 @@ def load_inference_model(
     checkpoint: Path | str = "best",
     device_override: Optional[str] = None,
     batch_size_override: Optional[int] = None,
+    inference_stride_override: Optional[int] = None,
 ) -> InferenceModel:
     """Reconstruct a model from its exact YAML and load its checkpoint."""
     config_file = Path(config_path)
@@ -112,6 +117,13 @@ def load_inference_model(
     else:
         raise ValueError(f"Unsupported model_type: {model_type}")
 
+    if inference_stride_override is not None:
+        if not temporal:
+            raise ValueError("inference_stride applies only to TCN/Transformer models")
+        stride = _positive_stride(inference_stride_override)
+        if stride > window_size:
+            raise ValueError(f"inference_stride={stride} must not exceed window_size={window_size}")
+
     checkpoint_path = _resolve_checkpoint(checkpoint, cfg.checkpoints_dir)
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
@@ -126,7 +138,7 @@ def load_inference_model(
     model.to(device)
     model.eval()
 
-    batch_size = int(batch_size_override or cfg.eval.batch_size)
+    batch_size = int(cfg.eval.batch_size if batch_size_override is None else batch_size_override)
     if batch_size <= 0:
         raise ValueError(f"batch_size must be > 0, got {batch_size}")
 
@@ -135,6 +147,7 @@ def load_inference_model(
         for key in ("epoch", "best_epoch", "best_root_error_mean_m")
         if key in checkpoint_payload
     }
+    policy = _load_yaml_or_json(config_file).get("temporal_policy", {})
     return InferenceModel(
         model_type=model_type,
         config=cfg,
@@ -149,5 +162,7 @@ def load_inference_model(
         stride=stride,
         pad_mode=pad_mode,
         batch_size=batch_size,
+        aggregation=str(policy.get("aggregation", "mean")),
+        max_gap_s=float(policy.get("max_gap_s", 0.25)),
+        max_window_span_s=policy.get("max_window_span_s"),
     )
-

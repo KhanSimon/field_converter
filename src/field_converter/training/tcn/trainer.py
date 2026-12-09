@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
@@ -37,6 +38,8 @@ class TrainerState:
     best_root_error_mean_m: float = float("inf")
     best_epoch: int = -1
     epochs_since_improve: int = 0
+    elapsed_seconds: float = 0.0
+    stop_reason: str = "max_epochs"
 
 
 def _save_checkpoint(
@@ -83,6 +86,8 @@ def train_temporal_root(
     min_bbox_margin_px: Optional[float],
     checkpoints_dir: Path,
     train_log_csv: Path,
+    max_duration_seconds: Optional[float] = None,
+    aggregation: str = "mean",
 ) -> TrainerState:
     ensure_dir(checkpoints_dir)
     ensure_dir(train_log_csv.parent)
@@ -98,9 +103,13 @@ def train_temporal_root(
         save_predictions_npz=False,
         save_predictions_csv=False,
         prediction_mode=prediction_mode,
+        aggregation=aggregation,
     )
 
     state = TrainerState()
+    started = time.monotonic()
+    if max_duration_seconds is not None and max_duration_seconds <= 0:
+        raise ValueError("max_duration_seconds must be positive")
 
     write_header = (not train_log_csv.exists()) or train_log_csv.stat().st_size == 0
     with train_log_csv.open("a", newline="", encoding="utf-8") as f:
@@ -135,6 +144,9 @@ def train_temporal_root(
             )
 
         for epoch in range(1, int(epochs) + 1):
+            if max_duration_seconds is not None and time.monotonic() - started >= max_duration_seconds:
+                state.stop_reason = "time_budget"
+                break
             state.epoch = epoch
             model.train()
 
@@ -154,6 +166,9 @@ def train_temporal_root(
 
             pbar = tqdm(train_loader, desc=f"train epoch {epoch}")
             for batch_idx, batch in enumerate(pbar):
+                if max_duration_seconds is not None and n_batches > 0 and time.monotonic() - started >= max_duration_seconds:
+                    state.stop_reason = "time_budget_partial_epoch"
+                    break
                 batch = {
                     k: (v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
                     for k, v in batch.items()
@@ -296,7 +311,7 @@ def train_temporal_root(
                 diagnostics_prefix=f"valid_epoch_{epoch:03d}",
             )
             valid_metrics = valid_out.metrics
-            valid_root_err = float(valid_metrics.get("root_error_mean_m", float("inf")))
+            valid_root_err = float(valid_metrics.get("world_root_error_mean_m", valid_metrics.get("root_error_mean_m", float("inf"))))
 
             _save_checkpoint(
                 path=checkpoints_dir / "last.pt",
@@ -354,9 +369,13 @@ def train_temporal_root(
                     worst_batch_diagnostic,
                 )
 
+            if state.stop_reason == "time_budget_partial_epoch":
+                break
             if early_stopping_patience > 0 and state.epochs_since_improve >= int(early_stopping_patience):
+                state.stop_reason = "early_stopping"
                 break
 
+    state.elapsed_seconds = time.monotonic() - started
     return state
 
 

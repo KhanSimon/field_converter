@@ -10,6 +10,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from field_converter.postprocessing import SmoothingConfig
+from field_converter.evaluation.trajectory_cache import evaluate_postprocessed_predictions
 from field_converter.evaluation.diagnostics import PredictionDiagnostics
 from field_converter.evaluation.evaluator import EvalOutputs
 from field_converter.evaluation.metrics import MetricsAccumulator
@@ -86,7 +88,9 @@ class TemporalEvaluator:
     Runs the model on overlapping windows, aggregates per-frame predictions,
     then computes metrics on the aggregated per-frame outputs.
 
-    Aggregation is currently a simple mean over overlaps.
+    Legacy aggregation is a mean over overlaps. ``nearest_center`` retains
+    one closest-center window per frame (earlier window wins exact ties), so
+    fusing predictions does not double the effective temporal support.
     """
 
     def __init__(
@@ -97,12 +101,20 @@ class TemporalEvaluator:
         save_predictions_npz: bool = True,
         save_predictions_csv: bool = False,
         prediction_mode: PredictionModeStr = "absolute",
+        postprocessing: SmoothingConfig | None = None,
+        timeline_dir: Path | None = None,
+        aggregation: str = "mean",
     ) -> None:
         self.stats = stats
         self.device = device
-        self.save_predictions_npz = bool(save_predictions_npz)
+        self.postprocessing = postprocessing
+        self.timeline_dir = timeline_dir
+        self.save_predictions_npz = bool(save_predictions_npz or postprocessing is not None)
         self.save_predictions_csv = bool(save_predictions_csv)
         self.prediction_mode = prediction_mode
+        if aggregation not in {"mean", "nearest_center"}:
+            raise ValueError(f"Unknown overlap aggregation: {aggregation}")
+        self.aggregation = aggregation
 
     @torch.no_grad()
     def evaluate_split(
@@ -152,6 +164,7 @@ class TemporalEvaluator:
         # ---- Pass 1: aggregate root_pred_norm per frame
         sums: Dict[Tuple[int, int], np.ndarray] = {}
         counts: Dict[Tuple[int, int], np.ndarray] = {}
+        center_distances: Dict[Tuple[int, int], np.ndarray] = {}
 
         for batch in dataloader:
             x = batch["x"].to(self.device, dtype=torch.float32)
@@ -185,6 +198,7 @@ class TemporalEvaluator:
                         T_est = int(seq_lengths[sid])
                     sums[(sid, pid)] = np.zeros((T_est, 3), dtype=np.float64)
                     counts[(sid, pid)] = np.zeros((T_est,), dtype=np.int64)
+                    center_distances[(sid, pid)] = np.full(T_est, np.inf)
 
                 frames = frame_indices_b[bi]
                 ok = frames >= 0
@@ -194,8 +208,16 @@ class TemporalEvaluator:
                 f = frames[ok].astype(np.int64, copy=False)
                 p = pred_np[bi][ok].astype(np.float64, copy=False)
 
-                np.add.at(sums[(sid, pid)], f, p)
-                np.add.at(counts[(sid, pid)], f, 1)
+                if self.aggregation == "nearest_center":
+                    distance = np.abs(f - (f[0] + f[-1]) / 2)
+                    keep = distance < center_distances[(sid, pid)][f]
+                    selected = f[keep]
+                    sums[(sid, pid)][selected] = p[keep]
+                    counts[(sid, pid)][selected] = 1
+                    center_distances[(sid, pid)][selected] = distance[keep]
+                else:
+                    np.add.at(sums[(sid, pid)], f, p)
+                    np.add.at(counts[(sid, pid)], f, 1)
 
         # Coverage stats
         covered = 0
@@ -318,7 +340,9 @@ class TemporalEvaluator:
                     pred_norm_full[~pred_finite] = 0.0
 
                 # Only evaluate frames where root is valid *and* covered by at least one window.
-                vm = valid_mask[pid]
+                vm = valid_mask[pid] & np.isfinite(root_gt_norm[pid]).all(axis=-1)
+                if root_init_norm is not None:
+                    vm &= np.isfinite(root_init_norm[pid]).all(axis=-1)
                 eval_mask = vm & usable
                 frames = np.flatnonzero(eval_mask)
                 if frames.size == 0:
@@ -677,6 +701,14 @@ class TemporalEvaluator:
                 out_dir=diagnostics_dir,
                 prefix=diagnostics_prefix or split_name,
             )
+
+        if self.postprocessing is not None and predictions_npz_path is not None:
+            filtered_metrics = evaluate_postprocessed_predictions(
+                predictions_npz_path, Path(dataloader.dataset.data_dir), split_name,
+                self.postprocessing, timeline_dir=self.timeline_dir)
+            metrics = {**{"raw_" + key: value for key, value in metrics.items()}, **filtered_metrics}
+            predictions_npz_path = out_dir / f"{split_name}_{self.postprocessing.family}_world_predictions.npz"
+            predictions_csv_path = None  # separately preserved CSV describes raw roots
 
         return (
             EvalOutputs(metrics=metrics, predictions_npz_path=predictions_npz_path, predictions_csv_path=predictions_csv_path),

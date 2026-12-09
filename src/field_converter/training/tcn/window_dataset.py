@@ -9,7 +9,10 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from field_converter.postprocessing.timeline import sequence_resets, sequence_timestamps
+from field_converter.postprocessing.smoothing import trajectory_segments
 from field_converter.training.config import CamFeatTypeStr, InputConfig, PredictionModeStr
+from field_converter.training.features import build_frame_features
 from field_converter.training.filters import filter_valid_mask_bbox_geometry, filter_valid_mask_in_image
 from field_converter.training.root_init import default_root_init_dir, load_root_init_sequence
 from field_converter.training.tcn.config import PadModeStr
@@ -76,7 +79,14 @@ class NormalizedWindowDataset(Dataset[Dict[str, Any]]):
         min_bbox_height_px: Optional[float] = None,
         min_bbox_margin_px: Optional[float] = None,
         filter_by_min_valid_ratio: bool = True,
+        timeline_dir: Optional[Path | str] = None,
+        max_gap_s: float = 0.25,
+        max_window_span_s: Optional[float] = None,
     ) -> None:
+        self.timeline_dir = Path(timeline_dir) if timeline_dir is not None else None
+        self.max_gap_s = float(max_gap_s)
+        self.max_window_span_s = max_window_span_s
+        self._window_ends: dict[tuple[int, int, int], int] = {}
         self.data_dir = Path(data_dir)
         self.split = split
         self.input_config = input_config
@@ -245,30 +255,40 @@ class NormalizedWindowDataset(Dataset[Dict[str, Any]]):
             if T <= 0 or P <= 0:
                 continue
 
-            if T >= self.window_size:
-                starts = list(range(0, T - self.window_size + 1, self.stride))
-                last = T - self.window_size
-                if not starts:
-                    starts = [0]
-                if starts[-1] != last:
-                    starts.append(last)
-            else:
-                starts = [0]
-
+            with np.load(path, allow_pickle=True) as npz:
+                valid_mask &= np.isfinite(npz["Y_root_cam_gt"]).all(axis=-1)
+                metadata = {key: npz[key] for key in ("timestamps_s", "reset_mask", "shot_ids", "shot_id", "track_ids", "track_id", "segment_ids", "segment_id") if key in npz.files}
+            if self.requires_root_init:
+                valid_mask &= np.isfinite(load_root_init_sequence(self.root_init_dir, self.split, seq_name)).all(axis=-1)
+            timeline_path = self.timeline_dir / f"{seq_name}.npz" if self.timeline_dir is not None else None
+            times = sequence_timestamps(metadata, T, timeline_path) if timeline_path is not None else None
             seq_windows: list[list[int]] = []
             for person_idx in range(P):
-                for start in starts:
-                    if T >= self.window_size:
-                        wmask = valid_mask[person_idx, start : start + self.window_size]
-                    else:
-                        wmask = np.zeros((self.window_size,), dtype=bool)
-                        wmask[:T] = valid_mask[person_idx, :T]
-
-                    ratio = float(wmask.mean()) if wmask.size > 0 else 0.0
-                    if self.filter_by_min_valid_ratio and ratio < self.min_valid_ratio:
-                        continue
-
-                    seq_windows.append([int(seq_idx), int(person_idx), int(start)])
+                if times is not None:
+                    resets = sequence_resets(metadata, person_idx, T, timeline_path)
+                    segments = trajectory_segments(times, valid_mask[person_idx], reset_mask=resets,
+                                                   max_gap_s=self.max_gap_s)
+                    bounds = [(int(seg[0]), int(seg[-1]) + 1) for seg in segments]
+                else:
+                    bounds = [(0, T)]
+                for segment_start, segment_end in bounds:
+                    last_start = max(segment_start, segment_end - self.window_size)
+                    segment_starts = list(range(segment_start, last_start + 1, self.stride))
+                    if not segment_starts or segment_starts[-1] != last_start:
+                        segment_starts.append(last_start)
+                    for start in segment_starts:
+                        end = min(start + self.window_size, segment_end)
+                        if times is not None and self.max_window_span_s is not None:
+                            # Irregular timestamps: never enlarge the physical input context.
+                            end = min(end, int(np.searchsorted(times, times[start] + self.max_window_span_s + 1e-12, side="right")))
+                        wmask = np.zeros(self.window_size, dtype=bool)
+                        wmask[:end - start] = valid_mask[person_idx, start:end]
+                        if self.filter_by_min_valid_ratio and float(wmask.mean()) < self.min_valid_ratio:
+                            continue
+                        if not wmask.any():
+                            continue
+                        self._window_ends[(seq_idx, person_idx, start)] = end
+                        seq_windows.append([seq_idx, person_idx, start])
 
             if self.max_windows_per_sequence is not None and len(seq_windows) > int(self.max_windows_per_sequence):
                 rng = np.random.default_rng(self.seed ^ _stable_hash_int(seq_name))
@@ -346,6 +366,9 @@ class NormalizedWindowDataset(Dataset[Dict[str, Any]]):
                 image_size=image_size,
                 min_in_image_joints_ratio=float(self.min_in_image_joints_ratio),
             )
+        valid_mask &= np.isfinite(payload["Y_root_cam_gt"]).all(axis=-1)
+        if self.requires_root_init:
+            valid_mask &= np.isfinite(payload["root_init_norm"]).all(axis=-1)
         payload["valid_mask_used"] = valid_mask
 
         return payload
@@ -374,117 +397,59 @@ class NormalizedWindowDataset(Dataset[Dict[str, Any]]):
         if not (0 <= person_idx < P):
             raise IndexError(f"person_idx out of bounds: {person_idx} (P={P})")
 
-        # Frame indices for this window.
-        if T >= self.window_size:
-            frames = np.arange(frame_start, frame_start + self.window_size, dtype=np.int64)
-            in_bounds = np.ones((self.window_size,), dtype=bool)
-            frames_fetch = frames
-            frame_indices = frames
-        else:
-            if self.pad_mode == "none":
-                raise ValueError(
-                    f"Sequence shorter than window_size with pad_mode='none': seq={seq_name} T={T} window_size={self.window_size}"
-                )
-
-            raw = np.arange(self.window_size, dtype=np.int64)
-            in_bounds = raw < T
-            frame_indices = np.where(in_bounds, raw, -1)
-
-            if self.pad_mode == "edge":
-                frames_fetch = np.clip(raw, 0, max(0, T - 1))
-            else:  # zero
-                frames_fetch = raw  # will be handled by explicit zero-padding below
+        # Segment padding is never fetched from the next shot / track fragment.
+        raw = frame_start + np.arange(self.window_size, dtype=np.int64)
+        end = self._window_ends.get((seq_idx, person_idx, frame_start), T)
+        in_bounds = raw < end
+        frame_indices = np.where(in_bounds, raw, -1)
+        frames_fetch = np.clip(raw, frame_start, max(frame_start, end - 1))
+        if not in_bounds.all() and self.pad_mode == "none":
+            raise ValueError(f"Segment shorter than window_size with pad_mode='none': {seq_name}")
 
         # ------------------------------------------------------------------
         # Gather per-frame tensors
         # ------------------------------------------------------------------
 
-        def _alloc_zeros(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
-            return np.zeros(shape, dtype=dtype)
+        # Edge padding uses clamped indices to fetch.
+        x3d_sam = np.asarray(payload["skel_3d_sam3dbody_from_bbox_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,25,3)
+        _nan_to_num_inplace(x3d_sam)
 
-        if T >= self.window_size or self.pad_mode == "edge":
-            # Edge padding uses clamped indices to fetch.
-            x3d_sam = np.asarray(payload["skel_3d_sam3dbody_from_bbox_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,25,3)
-            _nan_to_num_inplace(x3d_sam)
+        root_gt = np.asarray(payload["Y_root_cam_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,3)
+        _nan_to_num_inplace(root_gt)
+        if self.requires_root_init:
+            root_init = np.asarray(payload["root_init_norm"][person_idx, frames_fetch], dtype=np.float32)
+            _nan_to_num_inplace(root_init)
 
-            root_gt = np.asarray(payload["Y_root_cam_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,3)
-            _nan_to_num_inplace(root_gt)
+        valid_mask = np.asarray(valid_mask_used[person_idx, frames_fetch], dtype=bool)  # (W,)
+        valid_joints = np.asarray(payload["valid_joints"][person_idx, frames_fetch], dtype=bool)  # (W,25)
+
+        K = np.asarray(payload["K"][frames_fetch], dtype=np.float32)  # (W,3,3)
+        R = np.asarray(payload["R"][frames_fetch], dtype=np.float32)  # (W,3,3)
+        t = np.asarray(payload["t"][frames_fetch], dtype=np.float32)  # (W,3)
+        k = np.asarray(payload["k"][frames_fetch], dtype=np.float32)  # (W,2)
+
+        Y_cam_gt = np.asarray(payload["Y_cam_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,25,3)
+        Y_2d_gt = np.asarray(payload["Y_2d_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,25,2)
+        _nan_to_num_inplace(Y_cam_gt)
+        _nan_to_num_inplace(Y_2d_gt)
+
+        # Mask out padded positions explicitly.
+        if not in_bounds.all():
+            valid_mask = valid_mask & in_bounds
+            valid_joints = valid_joints & in_bounds[:, None]
+
+            root_gt = root_gt.copy()
+            root_gt[~in_bounds] = 0.0
             if self.requires_root_init:
-                root_init = np.asarray(payload["root_init_norm"][person_idx, frames_fetch], dtype=np.float32)
-                _nan_to_num_inplace(root_init)
+                root_init = root_init.copy()
+                root_init[~in_bounds] = 0.0
 
-            valid_mask = np.asarray(valid_mask_used[person_idx, frames_fetch], dtype=bool)  # (W,)
-            valid_joints = np.asarray(payload["valid_joints"][person_idx, frames_fetch], dtype=bool)  # (W,25)
+            Y_cam_gt = Y_cam_gt.copy()
+            Y_cam_gt[~in_bounds] = 0.0
 
-            K = np.asarray(payload["K"][frames_fetch], dtype=np.float32)  # (W,3,3)
-            R = np.asarray(payload["R"][frames_fetch], dtype=np.float32)  # (W,3,3)
-            t = np.asarray(payload["t"][frames_fetch], dtype=np.float32)  # (W,3)
-            k = np.asarray(payload["k"][frames_fetch], dtype=np.float32)  # (W,2)
+            Y_2d_gt = Y_2d_gt.copy()
+            Y_2d_gt[~in_bounds] = 0.0
 
-            Y_cam_gt = np.asarray(payload["Y_cam_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,25,3)
-            Y_2d_gt = np.asarray(payload["Y_2d_gt"][person_idx, frames_fetch], dtype=np.float32)  # (W,25,2)
-            _nan_to_num_inplace(Y_cam_gt)
-            _nan_to_num_inplace(Y_2d_gt)
-
-            # Mask out padded positions explicitly.
-            if not in_bounds.all():
-                valid_mask = valid_mask & in_bounds
-                valid_joints = valid_joints & in_bounds[:, None]
-
-                root_gt = root_gt.copy()
-                root_gt[~in_bounds] = 0.0
-                if self.requires_root_init:
-                    root_init = root_init.copy()
-                    root_init[~in_bounds] = 0.0
-
-                Y_cam_gt = Y_cam_gt.copy()
-                Y_cam_gt[~in_bounds] = 0.0
-
-                Y_2d_gt = Y_2d_gt.copy()
-                Y_2d_gt[~in_bounds] = 0.0
-
-        else:
-            # Zero-padding: fill first T frames, rest zeros.
-            W = self.window_size
-
-            x3d_sam = _alloc_zeros((W, 25, 3), np.float32)
-            root_gt = _alloc_zeros((W, 3), np.float32)
-            root_init = _alloc_zeros((W, 3), np.float32)
-            valid_mask = _alloc_zeros((W,), bool)
-            valid_joints = _alloc_zeros((W, 25), bool)
-
-            K = _alloc_zeros((W, 3, 3), np.float32)
-            R = _alloc_zeros((W, 3, 3), np.float32)
-            t = _alloc_zeros((W, 3), np.float32)
-            k = _alloc_zeros((W, 2), np.float32)
-
-            Y_cam_gt = _alloc_zeros((W, 25, 3), np.float32)
-            Y_2d_gt = _alloc_zeros((W, 25, 2), np.float32)
-
-            if T > 0:
-                x3d_sam[:T] = np.asarray(
-                    payload["skel_3d_sam3dbody_from_bbox_gt"][person_idx, :T], dtype=np.float32
-                )
-                _nan_to_num_inplace(x3d_sam[:T])
-
-                root_gt[:T] = np.asarray(payload["Y_root_cam_gt"][person_idx, :T], dtype=np.float32)
-                _nan_to_num_inplace(root_gt[:T])
-                if self.requires_root_init:
-                    root_init[:T] = np.asarray(payload["root_init_norm"][person_idx, :T], dtype=np.float32)
-                    _nan_to_num_inplace(root_init[:T])
-
-                valid_mask[:T] = np.asarray(valid_mask_used[person_idx, :T], dtype=bool)
-                valid_joints[:T] = np.asarray(payload["valid_joints"][person_idx, :T], dtype=bool)
-
-                K[:T] = np.asarray(payload["K"][:T], dtype=np.float32)
-                R[:T] = np.asarray(payload["R"][:T], dtype=np.float32)
-                t[:T] = np.asarray(payload["t"][:T], dtype=np.float32)
-                k[:T] = np.asarray(payload["k"][:T], dtype=np.float32)
-
-                Y_cam_gt[:T] = np.asarray(payload["Y_cam_gt"][person_idx, :T], dtype=np.float32)
-                Y_2d_gt[:T] = np.asarray(payload["Y_2d_gt"][person_idx, :T], dtype=np.float32)
-                _nan_to_num_inplace(Y_cam_gt[:T])
-                _nan_to_num_inplace(Y_2d_gt[:T])
 
         invalid_frame_mask = ~valid_mask
 
@@ -511,131 +476,10 @@ class NormalizedWindowDataset(Dataset[Dict[str, Any]]):
         # ------------------------------------------------------------------
         # Build per-frame input matrix x: (W, D)
         # ------------------------------------------------------------------
-        parts: list[np.ndarray] = []
-
-        if self.input_config.use_x3d_sam_rel:
-            parts.append(x3d_sam.reshape(self.window_size, -1))
-
-        if self.input_config.use_x2d_img:
-            if T >= self.window_size or self.pad_mode == "edge":
-                x2d_img = np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt"][person_idx, frames_fetch], dtype=np.float32)
-                _nan_to_num_inplace(x2d_img)
-                if not in_bounds.all():
-                    x2d_img = x2d_img.copy()
-                    x2d_img[~in_bounds] = 0.0
-            else:
-                x2d_img = np.zeros((self.window_size, 25, 2), dtype=np.float32)
-                if T > 0:
-                    x2d_img[:T] = np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt"][person_idx, :T], dtype=np.float32)
-                    _nan_to_num_inplace(x2d_img[:T])
-            x2d_img = _zero_invalid_frames(x2d_img)
-            parts.append(x2d_img.reshape(self.window_size, -1))
-
-        if self.input_config.use_x2d_box:
-            if T >= self.window_size or self.pad_mode == "edge":
-                x2d_box = np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt_box"][person_idx, frames_fetch], dtype=np.float32)
-                _nan_to_num_inplace(x2d_box)
-                if not in_bounds.all():
-                    x2d_box = x2d_box.copy()
-                    x2d_box[~in_bounds] = 0.0
-            else:
-                x2d_box = np.zeros((self.window_size, 25, 2), dtype=np.float32)
-                if T > 0:
-                    x2d_box[:T] = np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt_box"][person_idx, :T], dtype=np.float32)
-                    _nan_to_num_inplace(x2d_box[:T])
-            x2d_box = _zero_invalid_frames(x2d_box)
-            parts.append(x2d_box.reshape(self.window_size, -1))
-
-        if self.input_config.use_pitch_points_2d:
-            if T >= self.window_size or self.pad_mode == "edge":
-                pitch_2d = np.asarray(payload["pitch_points_2d"][frames_fetch], dtype=np.float32)
-                valid_pitch = np.asarray(payload["valid_pitch_points"][frames_fetch], dtype=bool)
-                _nan_to_num_inplace(pitch_2d)
-                if not in_bounds.all():
-                    pitch_2d = pitch_2d.copy()
-                    valid_pitch = valid_pitch.copy()
-                    pitch_2d[~in_bounds] = 0.0
-                    valid_pitch[~in_bounds] = False
-            else:
-                pitch_2d = np.zeros((self.window_size, NUM_PITCH_POINTS, 2), dtype=np.float32)
-                valid_pitch = np.zeros((self.window_size, NUM_PITCH_POINTS), dtype=bool)
-                if T > 0:
-                    pitch_2d[:T] = np.asarray(payload["pitch_points_2d"][:T], dtype=np.float32)
-                    valid_pitch[:T] = np.asarray(payload["valid_pitch_points"][:T], dtype=bool)
-                    _nan_to_num_inplace(pitch_2d[:T])
-
-            if pitch_2d.shape != (self.window_size, NUM_PITCH_POINTS, 2) or valid_pitch.shape != (
-                self.window_size,
-                NUM_PITCH_POINTS,
-            ):
-                raise ValueError(
-                    f"Expected {NUM_PITCH_POINTS} pitch points for seq={seq_name}; "
-                    f"got pitch_points_2d={pitch_2d.shape}, valid_pitch_points={valid_pitch.shape}"
-                )
-            pitch_2d = _zero_invalid_frames(pitch_2d)
-            valid_pitch = _zero_invalid_frames(valid_pitch)
-            parts.append(pitch_2d.reshape(self.window_size, -1))
-            parts.append(valid_pitch.astype(np.float32))
-
-        if self.input_config.use_bbox_feat:
-            bbox_key = _bbox_feat_key(self.input_config.bbox_clean_or_noisy)
-            if T >= self.window_size or self.pad_mode == "edge":
-                bbox_feat = np.asarray(payload[bbox_key][person_idx, frames_fetch], dtype=np.float32)
-                _nan_to_num_inplace(bbox_feat)
-                if not in_bounds.all():
-                    bbox_feat = bbox_feat.copy()
-                    bbox_feat[~in_bounds] = 0.0
-            else:
-                bbox_feat = np.zeros((self.window_size, 5), dtype=np.float32)
-                if T > 0:
-                    bbox_feat[:T] = np.asarray(payload[bbox_key][person_idx, :T], dtype=np.float32)
-                    _nan_to_num_inplace(bbox_feat[:T])
-            bbox_feat = _zero_invalid_frames(bbox_feat)
-            parts.append(bbox_feat.reshape(self.window_size, -1))
-
-        if self.input_config.use_cam_feat:
-            cam_key = _cam_feat_key(self.input_config.cam_feat_type)
-            cam_dim = 6 if self.input_config.cam_feat_type.startswith("base_") else 12
-            if T >= self.window_size or self.pad_mode == "edge":
-                cam_feat = np.asarray(payload[cam_key][frames_fetch], dtype=np.float32)
-                _nan_to_num_inplace(cam_feat)
-                if not in_bounds.all():
-                    cam_feat = cam_feat.copy()
-                    cam_feat[~in_bounds] = 0.0
-            else:
-                cam_feat = np.zeros((self.window_size, cam_dim), dtype=np.float32)
-                if T > 0:
-                    cam_feat[:T] = np.asarray(payload[cam_key][:T], dtype=np.float32)
-                    _nan_to_num_inplace(cam_feat[:T])
-            cam_feat = _zero_invalid_frames(cam_feat)
-            parts.append(cam_feat.reshape(self.window_size, -1))
-
-        if self.input_config.use_ground_intersection:
-            if T >= self.window_size or self.pad_mode == "edge":
-                ground = np.asarray(payload["ground_intersection"][person_idx, frames_fetch], dtype=np.float32)
-                _nan_to_num_inplace(ground)
-                if not in_bounds.all():
-                    ground = ground.copy()
-                    ground[~in_bounds] = 0.0
-            else:
-                ground = np.zeros((self.window_size, 3), dtype=np.float32)
-                if T > 0:
-                    ground[:T] = np.asarray(payload["ground_intersection"][person_idx, :T], dtype=np.float32)
-                    _nan_to_num_inplace(ground[:T])
-            ground = _zero_invalid_frames(ground)
-            parts.append(ground.reshape(self.window_size, -1))
-
-        if self.input_config.use_root_init_as_input:
-            parts.append(root_init.reshape(self.window_size, -1))
-
-        if self.input_config.use_valid_joints_as_input:
-            parts.append(valid_joints.astype(np.float32).reshape(self.window_size, -1))
-
-        if not parts:
-            raise RuntimeError("No input parts selected")
-
-        x = np.concatenate(parts, axis=-1).astype(np.float32, copy=False)
-        _nan_to_num_inplace(x)
+        # Fetch only real frames, then apply the common missing/context policy.
+        fetch = frames_fetch
+        x = build_frame_features(payload, self.input_config, person_idx=person_idx,
+                                 frames=fetch, valid_mask=valid_mask)
 
         sample: Dict[str, Any] = {
             "x": torch.from_numpy(x),

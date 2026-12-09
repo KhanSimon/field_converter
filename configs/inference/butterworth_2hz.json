@@ -1,0 +1,7 @@
+{
+  "family": "butterworth",
+  "cutoff_hz": 2.0,
+  "order": 3,
+  "min_segment_frames": 32,
+  "max_gap_s": 0.25
+}

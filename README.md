@@ -13,7 +13,6 @@
 </p>
 
 <p align="center">
-  <!-- Placeholder arXiv link; replace with the preprint identifier when available. -->
   <a href="https://arxiv.org/abs/2609.10498"><img src="https://img.shields.io/badge/Preprint-arXiv-B31B1B" alt="Preprint on arXiv"></a>
   <a href="https://huggingface.co/KhanSimon/field_converter"><img src="https://img.shields.io/badge/Model-Hugging%20Face-FFD21E" alt="Model on Hugging Face"></a>
 </p>
@@ -39,12 +38,12 @@ Five world-grounded pose estimates from the same broadcast clip. Ground truth is
 
 Field Converter localizes camera-relative 3D player poses in a shared, metric soccer-field coordinate system. Given synchronized player tracks, calibrated cameras, image-space keypoints, and self-centered 3D poses, it first obtains a geometry-based estimate of each player's root translation. A non-causal temporal model then predicts a residual correction before the relative skeleton is reconstructed in camera coordinates and transformed into the world frame.
 
-This repository provides the two best temporal variants:
+Two pretrained temporal variants accompany the paper.
 
-- **Field Converter-TCN**: a 41-frame temporal convolutional network with approximately 1.28 million parameters;
-- **Field Converter-Transformer**: a 41-frame Transformer encoder with approximately 1.25 million parameters.
+- **Field Converter-TCN** uses a 41-frame temporal convolutional network with approximately 1.28 million parameters.
+- **Field Converter-Transformer** uses a 41-frame Transformer encoder with approximately 1.25 million parameters.
 
-Both models operate at **50 FPS**. Field Converter implements the geometry and temporal localization stage; it does not detect players, estimate camera calibration, or infer a relative pose directly from raw video. Relative 2D and 3D player poses can be obtained with [SAM 3D Body](https://github.com/facebookresearch/sam-3d-body).
+Both models operate at **50 FPS**. Supply player tracks, camera calibration, and relative pose estimates from upstream tools. For 2D and 3D poses, see [SAM 3D Body](https://github.com/facebookresearch/sam-3d-body).
 
 ## Method
 
@@ -116,7 +115,7 @@ python -c "import torch, field_converter; print(torch.__version__); print('CUDA:
 
 ## Data
 
-The training data and broadcast videos are not distributed with this repository. Users must obtain the dataset separately and comply with its access and usage conditions. See the [FIFA Skeletal Tracking Starter Kit](https://github.com/FIFA-Skeletal-Light-Tracking-Challenge/FIFA-Skeletal-Tracking-Starter-Kit-2026) for the expected data organization.
+Obtain the dataset and broadcast videos separately under their respective access and usage conditions. The [FIFA Skeletal Tracking Starter Kit](https://github.com/FIFA-Skeletal-Light-Tracking-Challenge/FIFA-Skeletal-Tracking-Starter-Kit-2026) describes the expected data organization.
 
 Training assumes that the consolidated features, normalization statistics, split definition, and geometry-based root initialization have already been prepared:
 
@@ -182,11 +181,11 @@ Metrics are written to `outputs/eval_reports/<run_name>/metrics.json`, and dense
 
 ## Inference
 
-> Pretrained TCN and Transformer weights from the paper are available on Hugging Face.
+Pretrained weights are available on [Hugging Face](https://huggingface.co/KhanSimon/field_converter). Use the training configuration that matches your checkpoint.
 
 ### Required inputs
 
-Inference expects synchronized inputs sampled at **50 FPS**. It starts from calibrated, precomputed player observations rather than a raw broadcast video.
+Inference starts from synchronized, precomputed player observations and calibrated cameras. Set `--source-fps` to the input sampling rate so the pipeline can resample observations to the paper models' **50 FPS** timeline.
 
 ```text
 data/data_inference/
@@ -256,6 +255,26 @@ python -m field_converter.inference \
 
 Repeat `--sequence` to process several sequences, or omit it to process every complete sequence in the input directory.
 
+### Temporal smoothing
+
+Use `--inference-stride` to set the spacing between inference windows. An
+`--inference-config` profile can also set frame rates, stride, smoothing, and
+the output directory. The supplied Ekstraklasa profile resamples 25 FPS inputs
+to 50 FPS, uses stride 5, and applies a 2 Hz Butterworth filter. [Inference profile](configs/inference/ekstraklasa_smooth.yaml)
+
+To apply a filter to a saved prediction bundle, provide its NPZ and a new output directory.
+
+```bash
+python -m field_converter.inference.postprocess \
+  --input outputs/predictions/inference/field_converter_tcn/SEQUENCE_NAME/predictions.npz \
+  --output-dir outputs/predictions/inference_smoothed/field_converter_tcn/SEQUENCE_NAME \
+  --smoothing-config configs/inference/butterworth_2hz.json
+```
+
+Filtering operates on root translations in world metres and preserves the relative
+pose. Saved bundles retain the raw and filtered roots for comparison. For filter
+settings, timestamps, reset masks, and Slurm wrappers, see the [inference guide](scripts/inference/README.md).
+
 ### Inference outputs
 
 ```text
@@ -269,25 +288,56 @@ outputs/predictions/inference/<run_name>/<sequence>/
 
 Unless `--no-save-intermediate` is passed, preprocessing artifacts are also saved under `data/data_inference/{features,features_normalized,ground_intersection,root_init_cam,root_init_cam_normalized}/`.
 
+## Tests
+
+From the repository root, run the unit tests with the installed Python environment.
+The suite uses synthetic inputs and simulates Slurm submissions.
+
+```bash
+PYTHONPATH=src:. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -m unittest discover -s tests
+```
+
+## Experiments
+
+Adjust the data paths and Slurm settings for your environment before submitting jobs.
+
+- Compare MLP, TCN, and Transformer on five held-out matches using a shared feature schema and root loss, validation-only hyperparameter selection, and three paired seeds. The campaign also evaluates translation-only smoothing. [Matched comparison](scripts/comparison/README.md)
+- Evaluate changes to temporal features, positional encoding, and the windowing policy with staged validation. [Temporal improvement campaign](scripts/temporal_campaign/README.md)
+- Compare geometry-based and learned root refinement with fixed relative poses and a shared 50 Hz timeline. [Root refinement benchmark](scripts/root_refinement/README.md)
+- Reconstruct 3D players from Ekstraklasa broadcast observations and export poses and mesh parameters to Parquet and Zarr. [Ekstraklasa-3D pipeline](experiments/ekstraklasa_3d/README.md)
+
+The matched comparison campaign uses the `cv_train_clean` environment and
+trains all models from scratch. Its initial Slurm allocation is capped at
+480 GPU-hours. Preview the plan before submitting the campaign.
+
+```bash
+sbatch scripts/comparison/dry_run.sh
+sbatch scripts/comparison/submit_campaign.sh
+```
+
 ## Repository Structure
 
 ```text
 field_converter/
-├── assets/                       # Teaser and method figures
-├── configs/paper/                # TCN and Transformer release configurations
-├── data/                         # Dataset documentation and local data
+├── assets/                     # Teaser and method figures
+├── configs/                    # Paper, inference, and experiment settings
+├── experiments/                # Benchmark and dataset workflows
+├── scripts/                    # Training and Slurm entry points
 ├── src/field_converter/
-│   ├── data_preparation/          # Feature construction and normalization
-│   ├── geometry/                  # Projection and coordinate transforms
-│   ├── models/                    # TCN and Transformer refiners
-│   ├── training/                  # Datasets, trainers, and evaluation entry points
-│   ├── inference/                 # External-sequence preprocessing and prediction
-│   └── evaluation/                # Metrics and visualizations
+│   ├── data_preparation/        # Feature construction and normalization
+│   ├── evaluation/             # Metrics and visualizations
+│   ├── geometry/               # Projection and coordinate transforms
+│   ├── inference/              # Preprocessing and prediction on new sequences
+│   ├── models/                 # MLP, TCN, and Transformer refiners
+│   ├── postprocessing/         # Root translation filters and timing
+│   └── training/               # Datasets, trainers, and evaluation entry points
+├── tests/                      # Unit tests and cluster validation scripts
 └── pyproject.toml
 ```
 
 ## Limitations
 
 - Field Converter requires reliable player tracks, calibrated cameras, and upstream 2D/3D pose estimates.
-- Both temporal models are non-causal and use future as well as past context; they are intended for offline processing.
+- Both temporal models use future and past context for offline processing.
 - Accuracy may degrade for camera placements, field conventions, or image statistics outside the training distribution.

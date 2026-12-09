@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -10,6 +11,7 @@ import numpy as np
 
 from field_converter import pathseeker as ps
 from field_converter.inference.modeling import load_inference_model
+from field_converter.inference.settings import load_inference_settings, load_smoothing_config
 from field_converter.inference.pipeline import (
     predict_prepared_sequence,
     save_inference_result,
@@ -24,6 +26,16 @@ def _positive_fps(value: str) -> float:
     return fps
 
 
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected a positive integer") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError("Expected a positive integer")
+    return number
+
+
 def _build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -33,6 +45,10 @@ def _build_argparser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--model-type", required=True, choices=("mlp", "tcn", "transformer"))
     parser.add_argument("--config", required=True, type=Path, help="Exact YAML used to train the checkpoint")
+    parser.add_argument("--inference-config", type=Path, default=None,
+                        help="Separate YAML/JSON profile: inference_stride, smoothing, output_dir, source_fps, target_fps")
+    parser.add_argument("--inference-stride", type=_positive_int, default=None,
+                        help="Override temporal window stride without changing the training config or weights")
     parser.add_argument(
         "--checkpoint",
         default="best",
@@ -53,7 +69,7 @@ def _build_argparser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=ps.OUTPUTS_DIR / "predictions" / "inference",
+        default=None,
         help="Final output root; results go under <output>/<run>/<sequence>/",
     )
     parser.add_argument(
@@ -102,17 +118,17 @@ def _build_argparser() -> argparse.ArgumentParser:
         type=_positive_fps,
         default=None,
         help=(
-            "Current FPS of the input arrays. Providing it enables temporal resampling; "
-            "omit the option to keep the original timeline unchanged."
+            "Current FPS of the input arrays; overrides profile source_fps. "
+            "Temporal resampling is disabled only when source FPS is absent from both CLI and profile."
         ),
     )
     parser.add_argument(
         "--target-fps",
         type=_positive_fps,
-        default=50.0,
-        help="Target FPS when --source-fps is provided (default: 50)",
+        default=None,
+        help="Target FPS when source FPS is known; overrides profile target_fps (default: 50)",
     )
-    parser.add_argument("--batch-size", type=int, default=None, help="Override config eval.batch_size")
+    parser.add_argument("--batch-size", type=_positive_int, default=None, help="Override config eval.batch_size")
     parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda"),
@@ -124,20 +140,37 @@ def _build_argparser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not save data/data_inference/features*, ground_intersection and root_init intermediates",
     )
+    parser.add_argument("--smoothing-config", type=Path, default=None,
+                        help="YAML/JSON filter; overrides profile smoothing (selected_filter or SmoothingConfig fields)")
+    parser.add_argument("--timestamps-path", type=Path, default=None,
+                        help="Real timestamps_s .npy/.npz for one sequence")
+    parser.add_argument("--reset-mask-path", type=Path, default=None,
+                        help="Shot/tracking boundary mask .npy, (T,) or (P,T), for one sequence")
     parser.add_argument("--no-csv", action="store_true", help="Only save NPZ and JSON outputs")
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_argparser().parse_args(argv)
+    settings = load_inference_settings(args.inference_config)
+    smoothing = load_smoothing_config(args.smoothing_config) if args.smoothing_config is not None else settings.smoothing
+    stride = args.inference_stride if args.inference_stride is not None else settings.inference_stride
+    output_dir = args.output_dir or settings.output_dir or ps.OUTPUTS_DIR / "predictions" / "inference"
+    source_fps = args.source_fps if args.source_fps is not None else settings.source_fps
+    target_fps = args.target_fps if args.target_fps is not None else settings.target_fps
+    if smoothing.family != "identity" and source_fps is None and args.timestamps_path is None:
+        raise ValueError("Smoothing requires real timestamps: provide --source-fps or --timestamps-path")
     runtime = load_inference_model(
         model_type=args.model_type,  # type: ignore[arg-type]
         config_path=args.config,
         checkpoint=args.checkpoint,
         device_override=args.device,
         batch_size_override=args.batch_size,
+        inference_stride_override=stride,
     )
     sequences = select_sequences(args.input_dir, args.sequence)
+    if (args.timestamps_path is not None or args.reset_mask_path is not None) and len(sequences) != 1:
+        raise ValueError("Explicit timestamps/reset mask require exactly one sequence")
     explicit_size = tuple(args.image_size) if args.image_size is not None else None
 
     print("=== Qualitative root inference ===")
@@ -147,10 +180,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"checkpoint: {runtime.checkpoint_path}")
     print(f"device:     {runtime.device}")
     print(f"sequences:  {len(sequences)}")
-    if args.source_fps is None:
-        print("resampling: disabled (--source-fps not provided)")
+    print(f"output:     {output_dir / runtime.config.run_name}")
+    if runtime.temporal:
+        print(f"windows:    {runtime.window_size} frames; stride {runtime.stride} "
+              f"(training stride {runtime.config.dataset.stride}); aggregation={runtime.aggregation}")
+    print(f"smoothing:  {json.dumps(smoothing.to_dict())}")
+    if source_fps is None:
+        print("resampling: disabled (source FPS not provided in CLI/profile)")
     else:
-        print(f"resampling: {args.source_fps:g} FPS -> {args.target_fps:g} FPS")
+        print(f"resampling: {source_fps:g} FPS -> {target_fps:g} FPS")
 
     for sequence in sequences:
         print(f"\n[preprocess] {sequence}")
@@ -164,19 +202,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sam3d_sign=int(args.sam3d_sign),
             world_alignment_mode=args.world_alignment,
             box_normalization_min_size_px=float(args.box_normalization_min_size_px),
-            source_fps=args.source_fps,
-            target_fps=float(args.target_fps),
+            source_fps=source_fps,
+            target_fps=target_fps,
             save_intermediate=not bool(args.no_save_intermediate),
         )
-        if args.source_fps is not None:
+        if source_fps is not None:
             source_frames = int(np.asarray(prepared.raw["source_num_frames"]).item())
             target_frames = int(np.asarray(prepared.raw["frame_numbers"]).shape[0])
-            mode = "interpolation" if args.source_fps < args.target_fps else "sampling"
-            if np.isclose(args.source_fps, args.target_fps):
+            mode = "interpolation" if source_fps < target_fps else "sampling"
+            if np.isclose(source_fps, target_fps):
                 mode = "identity"
             print(
-                f"[resample]  {mode}: {source_frames} frames @ {args.source_fps:g} FPS "
-                f"-> {target_frames} frames @ {args.target_fps:g} FPS"
+                f"[resample]  {mode}: {source_frames} frames @ {source_fps:g} FPS "
+                f"-> {target_frames} frames @ {target_fps:g} FPS"
             )
         alignment = prepared.world_alignment
         source_center = np.asarray(alignment.camera_center_source_median)
@@ -188,18 +226,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"C_aligned={np.round(aligned_center, 2).tolist()})"
         )
         print(f"[predict]    {sequence}")
+        if args.timestamps_path is not None:
+            if args.timestamps_path.suffix == ".npz":
+                with np.load(args.timestamps_path, allow_pickle=False) as timeline:
+                    prepared.normalized["timestamps_s"] = timeline["timestamps_s"]
+            else:
+                prepared.normalized["timestamps_s"] = np.load(args.timestamps_path, allow_pickle=False)
+        if args.reset_mask_path is not None:
+            prepared.normalized["reset_mask"] = np.load(args.reset_mask_path, allow_pickle=False)
         prediction = predict_prepared_sequence(prepared, runtime)
         result = save_inference_result(
             prepared=prepared,
             prediction=prediction,
             runtime=runtime,
-            output_root=args.output_dir,
+            output_root=output_dir,
             save_csv=not bool(args.no_csv),
+            postprocessing=smoothing,
         )
         predicted = int(result.summary["num_predicted_positions"])
         root_init_valid = int(result.summary["num_root_init_valid_positions"])
         print(f"[saved]      {result.predictions_path}")
         print(f"              predicted={predicted}, root_init_valid={root_init_valid}")
+        diagnostics = result.summary.get("smoothing_diagnostics")
+        if diagnostics is not None:
+            before, after = diagnostics["before"], diagnostics["after"]
+            print("[regularity] " + json.dumps({
+                "hp3hz_rms_cm_before": before["hp3hz_pooled_rms_cm"],
+                "hp3hz_rms_cm_after": after["hp3hz_pooled_rms_cm"],
+                "median_second_difference_cm_before": before["median_second_difference_cm"],
+                "median_second_difference_cm_after": after["median_second_difference_cm"],
+            }))
         if bool(result.summary["camera_center_out_of_distribution_warning"]):
             zscore = float(result.summary["camera_center_max_abs_train_zscore"])
             print(
@@ -208,7 +264,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "may differ from the training setup."
             )
 
-    print(f"\nDone. Inference outputs: {args.output_dir / runtime.config.run_name}")
+    print(f"\nDone. Inference outputs: {output_dir / runtime.config.run_name}")
     return 0
 
 

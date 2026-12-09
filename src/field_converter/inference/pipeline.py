@@ -14,10 +14,13 @@ import torch
 from field_converter.data_preparation.features_creation import FeatureCreator
 from field_converter.data_preparation.normalize import NormalizationStats
 from field_converter.inference.modeling import InferenceModel
-from field_converter.inference.preprocessing import NUM_JOINTS, NUM_PITCH_POINTS, PreparedSequence
+from field_converter.inference.diagnostics import smoothing_diagnostics
+from field_converter.inference.preprocessing import PreparedSequence
+from field_converter.postprocessing import SmoothingConfig, smooth_root_world, trajectory_segments
+from field_converter.postprocessing.timeline import sequence_resets, sequence_timestamps
 from field_converter.inference.world_alignment import transform_world_points_aligned_to_source
 from field_converter.models.temporal import forward_temporal_root_model
-from field_converter.training.dataset import infer_input_dim
+from field_converter.training.features import build_frame_features
 from field_converter.training.filters import filter_valid_mask_bbox_geometry, filter_valid_mask_in_image
 from field_converter.training.prediction import apply_prediction_mode
 from field_converter.utils.io import ensure_dir, write_json
@@ -40,80 +43,9 @@ class InferenceResult:
     summary: Dict[str, Any]
 
 
-def _nan_to_num(value: np.ndarray) -> np.ndarray:
-    return np.nan_to_num(value, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-
-
-def _broadcast_time_feature(value: np.ndarray, N: int, T: int, *, name: str) -> np.ndarray:
-    arr = np.asarray(value, dtype=np.float32)
-    if arr.shape[0] != T:
-        raise ValueError(f"{name}: expected time dimension T={T}, got {arr.shape}")
-    return np.broadcast_to(arr[None, ...], (N,) + arr.shape)
-
-
 def build_input_matrix(payload: Dict[str, np.ndarray], input_config: Any) -> np.ndarray:
     """Build ``(N,T,D)`` inputs in the exact order used by training datasets."""
-    valid_mask = np.asarray(payload["valid_mask"], dtype=bool)
-    if valid_mask.ndim != 2:
-        raise ValueError(f"valid_mask must have shape (N,T), got {valid_mask.shape}")
-    N, T = (int(valid_mask.shape[0]), int(valid_mask.shape[1]))
-    parts: list[np.ndarray] = []
-
-    if input_config.use_x3d_sam_rel:
-        value = np.asarray(payload["skel_3d_sam3dbody_from_bbox_gt"], dtype=np.float32)
-        parts.append(value.reshape(N, T, NUM_JOINTS * 3))
-
-    if input_config.use_x2d_img:
-        value = np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt"], dtype=np.float32)
-        parts.append(value.reshape(N, T, NUM_JOINTS * 2))
-
-    if input_config.use_x2d_box:
-        value = np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt_box"], dtype=np.float32)
-        parts.append(value.reshape(N, T, NUM_JOINTS * 2))
-
-    if input_config.use_pitch_points_2d:
-        pitch = np.asarray(payload["pitch_points_2d"], dtype=np.float32)
-        pitch_valid = np.asarray(payload["valid_pitch_points"], dtype=bool)
-        if pitch.shape != (T, NUM_PITCH_POINTS, 2) or pitch_valid.shape != (T, NUM_PITCH_POINTS):
-            raise ValueError(
-                f"Expected pitch shapes {(T, NUM_PITCH_POINTS, 2)} and {(T, NUM_PITCH_POINTS)}, "
-                f"got {pitch.shape} and {pitch_valid.shape}"
-            )
-        parts.append(_broadcast_time_feature(pitch, N, T, name="pitch_points_2d").reshape(N, T, -1))
-        parts.append(
-            _broadcast_time_feature(pitch_valid.astype(np.float32), N, T, name="valid_pitch_points")
-        )
-
-    if input_config.use_bbox_feat:
-        bbox_key = "bbox_feat_clean" if input_config.bbox_clean_or_noisy == "clean" else "bbox_feat"
-        parts.append(np.asarray(payload[bbox_key], dtype=np.float32).reshape(N, T, 5))
-
-    if input_config.use_cam_feat:
-        camera_keys = {
-            "base_clean": "cam_feat_base_clean",
-            "base_noisy": "cam_feat_base_noisy",
-            "boosted_clean": "cam_feat_boosted_clean",
-            "boosted_noisy": "cam_feat_boosted_noisy",
-        }
-        camera_key = camera_keys[input_config.cam_feat_type]
-        camera = np.asarray(payload[camera_key], dtype=np.float32)
-        parts.append(_broadcast_time_feature(camera, N, T, name=camera_key))
-
-    if input_config.use_ground_intersection:
-        parts.append(np.asarray(payload["ground_intersection"], dtype=np.float32).reshape(N, T, 3))
-
-    if input_config.use_valid_joints_as_input:
-        parts.append(np.asarray(payload["valid_joints"], dtype=np.float32).reshape(N, T, NUM_JOINTS))
-
-    if not parts:
-        raise RuntimeError("No model input features selected")
-    inputs = np.concatenate(parts, axis=-1).astype(np.float32, copy=False)
-    _nan_to_num(inputs)
-
-    expected_dim = infer_input_dim(input_config)
-    if inputs.shape != (N, T, expected_dim):
-        raise ValueError(f"Input shape mismatch: got {inputs.shape}, expected {(N, T, expected_dim)}")
-    return inputs
+    return build_frame_features(payload, input_config)
 
 
 def effective_valid_mask(prepared: PreparedSequence, runtime: InferenceModel) -> np.ndarray:
@@ -204,19 +136,42 @@ def _window_starts(T: int, window_size: int, stride: int) -> list[int]:
     return starts
 
 
-def _window_specs(valid_mask: np.ndarray, window_size: int, stride: int) -> list[Tuple[int, np.ndarray]]:
+def _window_specs(valid_mask: np.ndarray, window_size: int, stride: int, *,
+                  timestamps_s: np.ndarray | None = None, reset_masks: np.ndarray | None = None,
+                  max_gap_s: float = .25, max_window_span_s: float | None = None) -> list[Tuple[int, np.ndarray]]:
     N, T = valid_mask.shape
     specs: list[Tuple[int, np.ndarray]] = []
     for person_idx in range(N):
-        for start in _window_starts(T, window_size, stride):
-            frames = np.full((window_size,), -1, dtype=np.int64)
-            if T >= window_size:
-                frames[:] = np.arange(start, start + window_size, dtype=np.int64)
-            else:
-                frames[:T] = np.arange(T, dtype=np.int64)
-            real = frames >= 0
-            if np.any(real) and np.any(valid_mask[person_idx, frames[real]]):
-                specs.append((person_idx, frames))
+        resets = reset_masks[person_idx] if reset_masks is not None else np.zeros(T, bool)
+        if timestamps_s is not None:
+            segments = trajectory_segments(timestamps_s, valid_mask[person_idx], reset_mask=resets, max_gap_s=max_gap_s)
+            bounds = [(int(segment[0]), int(segment[-1]) + 1) for segment in segments]
+        else:
+            boundaries = np.r_[0, np.flatnonzero(resets[1:]) + 1, T]
+            bounds = list(zip(boundaries[:-1], boundaries[1:]))
+        for lo, hi in bounds:
+            starts = [lo + offset for offset in _window_starts(hi - lo, window_size, stride)]
+            if timestamps_s is not None and max_window_span_s is not None:
+                if not np.isfinite(max_window_span_s) or max_window_span_s <= 0:
+                    raise ValueError("max_window_span_s must be finite and positive")
+                # Span-capped windows may be shorter than W. Anchor the final
+                # window at the actual span so it still reaches the last frame.
+                last = max(lo, hi - window_size, int(np.searchsorted(
+                    timestamps_s, timestamps_s[hi - 1] - max_window_span_s - 1e-12, side="left")))
+                starts = list(range(lo, last + 1, stride))
+                if starts[-1] != last:
+                    starts.append(last)
+            for index, start in enumerate(starts):
+                end = min(hi, start + window_size)
+                if timestamps_s is not None and max_window_span_s is not None:
+                    end = min(end, int(np.searchsorted(timestamps_s, timestamps_s[start] + max_window_span_s + 1e-12, side="right")))
+                    if index + 1 < len(starts) and starts[index + 1] > end:
+                        raise ValueError("inference stride exceeds the span-capped window coverage; "
+                                         "use a smaller stride or a larger max_window_span_s")
+                frames = np.full(window_size, -1, dtype=np.int64)
+                frames[:end - start] = np.arange(start, end)
+                if np.any(valid_mask[person_idx, start:end]):
+                    specs.append((person_idx, frames))
     return specs
 
 
@@ -232,6 +187,8 @@ def _predict_temporal(
     inputs: np.ndarray,
     valid_mask: np.ndarray,
     root_init_norm: np.ndarray,
+    timestamps_s: np.ndarray | None = None,
+    reset_masks: np.ndarray | None = None,
 ) -> DensePrediction:
     if runtime.window_size is None or runtime.stride is None:
         raise RuntimeError("Temporal runtime is missing window_size/stride")
@@ -248,7 +205,10 @@ def _predict_temporal(
     prediction_sums = np.zeros((N, T, 3), dtype=np.float64)
     output_sums = np.zeros((N, T, 3), dtype=np.float64)
     coverage = np.zeros((N, T), dtype=np.int32)
-    specs = _window_specs(valid_mask, W, int(runtime.stride))
+    center_distances = np.full((N, T), np.inf)
+    specs = _window_specs(valid_mask, W, int(runtime.stride), timestamps_s=timestamps_s,
+                          reset_masks=reset_masks, max_gap_s=runtime.max_gap_s,
+                          max_window_span_s=runtime.max_window_span_s)
 
     for specs_batch in _iter_batches(specs, runtime.batch_size):
         B = len(specs_batch)
@@ -290,9 +250,18 @@ def _predict_temporal(
                 continue
             positions = real_positions[keep]
             frame_keep = f[keep]
-            prediction_sums[person_idx, frame_keep] += prediction_np[batch_idx, positions]
-            output_sums[person_idx, frame_keep] += output_np[batch_idx, positions]
-            coverage[person_idx, frame_keep] += 1
+            if runtime.aggregation == "nearest_center":
+                distance = np.abs(frame_keep - (f[0] + f[-1]) / 2)
+                closer = distance < center_distances[person_idx, frame_keep]
+                selected, selected_positions = frame_keep[closer], positions[closer]
+                prediction_sums[person_idx, selected] = prediction_np[batch_idx, selected_positions]
+                output_sums[person_idx, selected] = output_np[batch_idx, selected_positions]
+                coverage[person_idx, selected] = 1
+                center_distances[person_idx, selected] = distance[closer]
+            else:
+                prediction_sums[person_idx, frame_keep] += prediction_np[batch_idx, positions]
+                output_sums[person_idx, frame_keep] += output_np[batch_idx, positions]
+                coverage[person_idx, frame_keep] += 1
 
     root_pred = np.full((N, T, 3), np.nan, dtype=np.float32)
     model_output_full = np.full((N, T, 3), np.nan, dtype=np.float32)
@@ -310,11 +279,15 @@ def predict_prepared_sequence(prepared: PreparedSequence, runtime: InferenceMode
     valid = effective_valid_mask(prepared, runtime)
     root_init = np.asarray(prepared.normalized["root_init_norm"], dtype=np.float32)
     if runtime.temporal:
+        times = np.asarray(prepared.normalized.get("timestamps_s", np.full(valid.shape[1], np.nan)))
+        times = sequence_timestamps(prepared.normalized, valid.shape[1]) if np.isfinite(times).all() else None
+        resets = np.stack([sequence_resets(prepared.normalized, person, valid.shape[1]) for person in range(valid.shape[0])])
         return _predict_temporal(
             runtime=runtime,
             inputs=inputs,
             valid_mask=valid,
             root_init_norm=root_init,
+            timestamps_s=times, reset_masks=resets,
         )
     return _predict_mlp(
         runtime=runtime,
@@ -429,6 +402,7 @@ def save_inference_result(
     runtime: InferenceModel,
     output_root: Path | str,
     save_csv: bool = True,
+    postprocessing: SmoothingConfig | None = None,
 ) -> InferenceResult:
     payload = prepared.normalized
     stats = NormalizationStats.load(runtime.config.normalization_stats_path)
@@ -447,6 +421,28 @@ def save_inference_result(
     k = np.asarray(payload["k"], dtype=np.float64)
     root_pred_world = _cam_points_to_world(root_pred_cam.astype(np.float64), R, t).astype(np.float32)
     root_pred_world[~valid] = np.nan
+    raw_root_world = root_pred_world.copy()
+    raw_root_cam = root_pred_cam.copy()
+    raw_root_norm = root_pred_norm.copy()
+    smoothing = postprocessing or SmoothingConfig()
+    diagnostic = None
+    timestamp_array = np.asarray(payload.get("timestamps_s", np.full(valid.shape[1], np.nan)))
+    if smoothing.family != "identity" or np.isfinite(timestamp_array).all():
+        timestamps = sequence_timestamps(payload, valid.shape[1])
+        resets = np.stack([sequence_resets(payload, person, valid.shape[1]) for person in range(valid.shape[0])])
+    if smoothing.family != "identity":
+        for person in range(valid.shape[0]):
+            root_pred_world[person] = smooth_root_world(
+                root_pred_world[person], timestamps, smoothing, valid_mask=valid[person],
+                reset_mask=resets[person])
+        root_pred_cam = (np.einsum("ntw,tcw->ntc", root_pred_world.astype(np.float64), R) + t[None]).astype(np.float32)
+        root_pred_norm = ((root_pred_cam - stats.mean_root) / stats.std_root).astype(np.float32)
+        root_pred_cam[~valid] = np.nan
+        root_pred_norm[~valid] = np.nan
+    if smoothing.family != "identity" or np.isfinite(timestamp_array).all():
+        diagnostic = smoothing_diagnostics(raw_root_world, root_pred_world, timestamps,
+                                           valid_mask=valid, reset_masks=resets)
+
     R_source = np.asarray(payload["R_source"], dtype=np.float64)
     t_source = np.asarray(payload["t_source"], dtype=np.float64)
     root_pred_world_source = _cam_points_to_world(
@@ -538,6 +534,15 @@ def save_inference_result(
         ),
         "camera_center_max_abs_train_zscore": camera_ood_max,
         "camera_center_out_of_distribution_warning": camera_ood_warning,
+        "smoothing": smoothing.to_dict(),
+        "temporal_inference": {
+            "window_size": getattr(runtime, "window_size", None),
+            "training_stride": getattr(runtime.config.dataset, "stride", None),
+            "inference_stride": getattr(runtime, "stride", None),
+            "aggregation": getattr(runtime, "aggregation", None),
+        },
+        "smoothing_diagnostics": diagnostic,
+        "delta_semantics": "root_delta_pred_* is the raw model output; root_delta_final_* is final root minus root_init.",
         "metrics_note": "No GT is available. Reprojection is only a proxy against observed SAM2D, not a GT metric.",
     }
 
@@ -553,6 +558,14 @@ def save_inference_result(
         "world_units": "metres",
     }
     output_payload: Dict[str, np.ndarray] = {
+        "root_world_raw_m": raw_root_world,
+        "root_raw_m": raw_root_cam,
+        "root_raw_norm": raw_root_norm,
+        "root_normalization_mean_m": np.asarray(stats.mean_root),
+        "root_normalization_std_m": np.asarray(stats.std_root),
+        "observed_sam2d_pixels": np.asarray(payload["skel_2d_sam3dbody_from_bbox_gt_pixels"], dtype=np.float32),
+        "valid_joints": np.asarray(payload["valid_joints"], dtype=bool),
+        "smoothing_json": np.asarray(json.dumps(smoothing.to_dict())),
         "valid_mask": valid,
         "base_valid_mask": np.asarray(payload["valid_mask"], dtype=bool),
         "root_init_valid": root_init_valid,
@@ -606,11 +619,16 @@ def save_inference_result(
         "root_init_source_world_m": root_init_world_source,
         "meta_json": np.array(json.dumps(meta), dtype=object),
     }
+    for timeline_key in ("reset_mask", "shot_ids", "shot_id", "track_ids", "track_id", "segment_ids", "segment_id"):
+        if timeline_key in payload:
+            output_payload[timeline_key] = np.asarray(payload[timeline_key])
     if runtime.config.prediction_mode == "delta":
         output_payload["root_delta_pred_norm"] = model_output_norm
         output_payload["root_delta_pred_cam_m"] = (
             model_output_norm * stats.std_root[None, None, :]
         ).astype(np.float32)
+        output_payload["root_delta_final_cam_m"] = correction_cam.astype(np.float32)
+        output_payload["root_delta_final_norm"] = (root_pred_norm - root_init_norm).astype(np.float32)
     else:
         output_payload["model_output_norm"] = model_output_norm
 

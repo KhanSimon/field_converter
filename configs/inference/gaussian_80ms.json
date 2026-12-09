@@ -1,0 +1,6 @@
+{
+  "family": "gaussian",
+  "sigma_s": 0.08,
+  "support_s": 0.8,
+  "max_gap_s": 0.025
+}

@@ -9,18 +9,31 @@ outputs/
 play_vizu/
 !src/field_converter/play_vizu/
 !src/field_converter/play_vizu/**
-tests/
+/external_baselines_20261029/
+/livraison_controle_voisins_2026-11-03/
+/livraison_*.tar.gz
 
+# Keep experiment source and test modules in Git.
+/experiments/*
+!/experiments/__init__.py
+!/experiments/ekstraklasa_3d/
+!/experiments/root_refinement/
+!/experiments/temporal_campaign/
+/tests/*
+!/tests/test_*.py
+!/tests/ekstraklasa_3d_chunks.py
+!/tests/ekstraklasa_3d_lease_slurm.py
+
+# Local environments, build metadata, and caches.
 .vscode/
 .env
+.venv/
+*.egg-info/
 __pycache__/
 *.pyc
-
 .cache
 .pytest_cache
 .mypy_cache
-.cache/matplotlib
-
 
 README_oldversion.md
 .DS_Store

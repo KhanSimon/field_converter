@@ -1,0 +1,22 @@
+{
+  "centre_source_m": [57.58, 39.08, 0],
+  "length_m": 105,
+  "width_m": 68,
+  "measurements": [
+    [0, "mi-terrain touche éloignée", [0, -34, 0], [732, 246]],
+    [0, "cercle à mi-terrain côté éloigné", [0, -9.15, 0], [743, 372]],
+    [0, "cercle à mi-terrain côté proche", [0, 9.15, 0], [760, 518]],
+    [0, "mi-terrain touche proche", [0, 34, 0], [796, 894]],
+    [0, "surface de réparation droite, coin intérieur éloigné", [36, -20.16, 0], [1377, 283]],
+    [0, "surface de réparation droite, coin intérieur proche", [36, 20.16, 0], [1788, 580]],
+    [0, "point de penalty droit", [41.5, 0, 0], [1649, 392]],
+    [10000, "mi-terrain touche éloignée", [0, -34, 0], [1563, 174]],
+    [10000, "cercle à mi-terrain côté éloigné", [0, -9.15, 0], [1556, 366]],
+    [10000, "cercle à mi-terrain côté proche", [0, 9.15, 0], [1547, 590]],
+    [10000, "surface de réparation gauche, coin intérieur proche", [-36, 20.16, 0], [16, 638]],
+    [10000, "point de penalty gauche", [-41.5, 0, 0], [208, 363]],
+    [52000, "cercle à mi-terrain côté éloigné", [0, -9.15, 0], [629, 252]],
+    [52000, "cercle à mi-terrain côté proche", [0, 9.15, 0], [651, 471]],
+    [52000, "mi-terrain touche proche", [0, 34, 0], [709, 1040]]
+  ]
+}

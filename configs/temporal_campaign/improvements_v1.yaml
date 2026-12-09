@@ -1,0 +1,128 @@
+campaign_name: temporal_improvements_v1
+data_dir: data
+data_output_root: data/temporal_campaign
+output_root: outputs/temporal_campaign
+base_configs:
+  mlp: configs/ablation/base_mlp_delta_pitch.yaml
+  tcn: configs/ablation/base_tcn_delta_pitch.yaml
+  transformer: configs/ablation/base_transformer_delta_pitch.yaml
+
+# A/B/C/D use only ENG_FRA's train and BRA_KOR validation. No pilot reads test.
+# The chosen architecture recipes are frozen before all final evaluations.
+folds:
+  eng_fra: {test_match: ENG_FRA, valid_match: BRA_KOR}
+  arg_cro: {test_match: ARG_CRO, valid_match: ARG_FRA}
+  fra_mor: {test_match: FRA_MOR, valid_match: MOR_POR}
+
+preprocessing:
+  sequences_file: sequences_gt.txt
+  raw_features_dirname: features
+  # Keep the current campaign's raw and normalized roots untouched.
+  raw_root_init_dirname: root_init_cam_temporal_improvements_v1
+  pelvis_mode: hips_mean
+  min_bbox_size_px: 10.0
+  seed: 12345
+
+notifications:
+  email: simonkhan160@gmail.com
+
+slurm:
+  partition: GPU_Compute
+  gres: gpu:L40S:1
+  cpus_per_task: 4
+  mem: 24G
+  concurrency: 1
+  stages:
+    prepare: {time: '04:00:00', cpus_per_task: 4, mem: 32G}
+    aggregate: {time: '02:00:00', cpus_per_task: 2, mem: 24G}
+
+campaign:
+  pilot_fold: eng_fra
+  pilot_seed: 1729
+  final_seeds: [1235, 2027, 31415]
+  num_workers: 2
+  input_config:
+    use_x3d_sam_rel: true
+    use_x2d_img: true
+    use_x2d_box: true
+    use_pitch_points_2d: true
+    use_bbox_feat: true
+    bbox_clean_or_noisy: clean
+    use_cam_feat: true
+    cam_feat_type: boosted_clean
+    use_ground_intersection: true
+    use_root_init_as_input: false
+    use_valid_joints_as_input: true
+  dataset_filters:
+    min_in_image_joints_ratio: null
+    min_bbox_width_px: null
+    min_bbox_height_px: null
+    min_bbox_margin_px: null
+  context:
+    frames: 41
+    fps: 50.0
+    stride: 8
+    fusion: nearest_center
+    max_gap_s: 0.25
+    # Reuse timestamp/reset observations read-only, copied into this campaign.
+    # Set null to decode local videos when this previous campaign is unavailable.
+    timeline_overrides_dir: outputs/comparison/matched_v1/timelines
+    cut_histogram_threshold: 0.7
+    camera_reset_degrees: 15.0
+    camera_reset_metres: 8.0
+  budget:
+    pilot: {epochs: 16, patience: 5, max_hours: 3.0, job_hours: 4.0}
+    final: {epochs: 45, patience: 10, max_hours: 6.5, job_hours: 8.0}
+    max_gpu_hours: 480
+    concurrency: 1
+  models:
+    mlp: {hidden_dims: [1024, 1024, 512], activation: gelu, dropout: 0.09001080793413965}
+    tcn: {encoder_hidden_dims: [128], temporal_hidden_dim: 128, temporal_dilations: [1, 2, 4], temporal_kernel_size: 3, activation: gelu, dropout: 0.14406297746295216, head_hidden_dims: [128]}
+    transformer: {encoder_hidden_dims: [128], d_model: 128, num_layers: 2, num_heads: 4, dim_feedforward: 256, dropout: 0.14406297746295216, activation: gelu, positional_encoding: learned, max_window_size: 41, norm_first: true, head_hidden_dims: [128]}
+  optimizers:
+    mlp: {lr: 0.00011984751871948671, weight_decay: 0.0000030514331260558116, schedule: none}
+    tcn: {lr: 0.000517922905742365, weight_decay: 0.0008493152922986818, schedule: none}
+    transformer: {lr: 0.0005700201173607264, weight_decay: 0.0008493152922986818, schedule: none}
+  batch_sizes: {mlp: 512, tcn: 64, transformer: 64}
+  eval_batch_sizes: {mlp: 1024, tcn: 64, transformer: 64}
+  loss:
+    beta_m: 0.10
+    position_scale_m: 0.10
+    velocity_scale_m_s: 1.0
+    acceleration_scale_m_s2: 10.0
+    velocity_weight: 0.05
+    acceleration_weight: 0.01
+    consistency_weight: 0.05
+    cam3d_weight: 0.05
+    reprojection_weight: 0.05
+  relative_max_distance: 80
+  local_attention_radius: 8
+  central_frames: 9
+  central_edge_weight: 0.1
+  longer_tcn_frames: 81
+  longer_tcn_dilations: [1, 2, 4, 8]
+  camera_center_scale: [52.5, 34.0, 10.0]
+  pretraining:
+    # Included inside the same run's total training-time cap, never external weights.
+    epochs: 6
+    max_budget_fraction: 0.35
+    freeze_frame_epochs: 2
+    frame_lr_factor: 0.1
+    optimizer: {lr: 0.001, weight_decay: 0.0001, schedule: none}
+    model: {hidden_dims: [256, 256, 128], activation: gelu, dropout: 0.1}
+  wave_d: [central, random_phase, overlap, longer_tcn, frame_pretrained, observed_mask, camera_physical]
+  # Supported optional D methods: structured_encoder, camera_zero, cam3d,
+  # reprojection, tcn_norm_mask, no_ground_intersection. Increasing this list
+  # increases the allocation bound; update max_gpu_hours deliberately.
+  smoothing:
+    seed: 271828
+    trials_per_family: 6
+    support_s: 0.8
+    max_gap_s: 0.25
+    polyorders: [2, 3]
+    ranges:
+      sigma_s: [0.01, 0.25]
+      window_s: [0.06, 0.8]
+      process_noise: [0.001, 100.0]
+      measurement_var: [0.0001, 10.0]
+      initial_velocity_var: [0.1, 100.0]

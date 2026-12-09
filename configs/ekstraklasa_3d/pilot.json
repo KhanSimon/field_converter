@@ -1,0 +1,27 @@
+{
+  "half_root": "../data/ekstraklasa/half2",
+  "tracking_run": "tracking_final_half2_wumUG2ET",
+  "output": "outputs/ekstraklasa_3d_pilot",
+  "fifa_repo": "../fifa_3DCV_challenge",
+  "sam_model": "../../models/sam-3d-body-dinov3",
+  "sam_python": "../../.conda/envs/4D-humans/bin/python",
+  "sam_gpu_python": "../../.conda/envs/yolo/bin/python",
+  "field_python": "../../.conda/envs/cv_train_clean/bin/python",
+  "data_python": "../../.conda/envs/ball_traj/bin/python",
+  "match_id": "legia_warszawa-piast_gliwice-20251214",
+  "half_id": "half_2",
+  "video_name": "input-002.mkv",
+  "width": 1920,
+  "height": 1080,
+  "fps": 25,
+  "frame_count": 72925,
+  "calibration_size": [640, 360],
+  "margin_frames": 45,
+  "max_batch": 6,
+  "seed": 1235,
+  "clips": [
+    {"name": "jeu_ouvert", "start": 28443, "stop": 28693, "audit": [28468, 28568, 28668]},
+    {"name": "duel_occlusion", "start": 45856, "stop": 46106, "audit": [45881, 45981, 46081]},
+    {"name": "coup_arrete", "start": 52875, "stop": 53125, "audit": [52900, 53000, 53100]}
+  ]
+}

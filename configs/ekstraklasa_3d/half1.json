@@ -1,0 +1,13 @@
+{
+  "pilot_config": "configs/ekstraklasa_3d/pilot.json",
+  "validated_campaign": "configs/ekstraklasa_3d/half2.json",
+  "half_id": "half_1",
+  "source": "../data/ekstraklasa/half_1",
+  "video_name": "input-001.mkv",
+  "frame_count": 67900,
+  "output": "outputs/ekstraklasa_3d_half1",
+  "chunk_frames": 1000,
+  "context_frames": 45,
+  "landmarks_path": "configs/ekstraklasa_3d/landmarks_half1.json",
+  "ball_gt_separator": ","
+}

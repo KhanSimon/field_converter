@@ -1,0 +1,12 @@
+{
+  "pilot_config": "configs/ekstraklasa_3d/pilot.json",
+  "output": "outputs/ekstraklasa_3d_half2",
+  "chunk_frames": 1000,
+  "context_frames": 45,
+  "benchmark": {
+    "batch_sizes": [3, 6, 12, 16, 24],
+    "tune_spans": [[28466, 28472], [46120, 46126], [52852, 52858]],
+    "steady_spans": [[28500, 28610], [45910, 46020], [52930, 53040]],
+    "fidelity_max": {"pred_keypoints_2d": 0.5, "pred_keypoints_3d": 0.002, "pred_cam_t": 0.05, "mhr_audit_vertices": 0.002}
+  }
+}
