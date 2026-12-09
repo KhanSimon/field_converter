@@ -9,8 +9,10 @@ outputs/
 play_vizu/
 !src/field_converter/play_vizu/
 !src/field_converter/play_vizu/**
-/external_baselines_20261029/
-/livraison_controle_voisins_2026-11-03/
+
+# Local baseline copies and delivery bundles.
+/external_baselines_*/
+/livraison_*/
 /livraison_*.tar.gz
 
 # Keep experiment source and test modules in Git.
